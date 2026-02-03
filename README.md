@@ -1,4 +1,4 @@
-# Prov-GigaPath
+# SRST
 
 ## A whole-slide foundation model for digital pathology from real-world data
 
@@ -8,7 +8,7 @@ Hanwen Xu*, Naoto Usuyama*, Jaspreet Bagga, Sheng Zhang, Rajesh Rao, Tristan Nau
 
 [![License](https://img.shields.io/badge/Code%20License-Prov%20GigaPath-red)]()
 
-## 📢 News
+<!-- ## 📢 News
 
 ### September 2024
 - **Embeddings**: We are pleased to share a new notebook, showcasing embedding visualization for Prov-GigaPath. Check out the [notebook](https://github.com/prov-gigapath/prov-gigapath/blob/main/demo/gigapath_pca_visualization_timm.ipynb) to get started.
@@ -22,12 +22,12 @@ Hanwen Xu*, Naoto Usuyama*, Jaspreet Bagga, Sheng Zhang, Rajesh Rao, Tristan Nau
 - **New Demo Notebook Available**: We have prepared a new notebook for the walkthrough of the Prov-GigaPath model. This notebook provides a detailed demonstration of how to load and run the pretrained model. You can check it out [here](https://github.com/prov-gigapath/prov-gigapath/blob/main/demo/run_gigapath.ipynb).
 
 ### May 2024
-- **Initial Model and Code Release**: We are excited to announce that the initial release of the Prov-GigaPath model and its code is now available. The [GigaPath paper](https://aka.ms/gigapath) has been published in *Nature*.
+- **Initial Model and Code Release**: We are excited to announce that the initial release of the Prov-GigaPath model and its code is now available. The [GigaPath paper](https://aka.ms/gigapath) has been published in *Nature*. -->
 
 ## Model Overview
 
 <p align="center">
-    <img src="images/gigapath_overview.png" width="90%"> <br>
+    <img src="images/pipeline_model.png" width="90%"> <br>
 
   *Overview of Prov-GigaPath model architecture*
 
