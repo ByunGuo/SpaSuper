@@ -1,0 +1,25 @@
+name: SpaSuper
+channels:
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - numpy=1.24
+  - pandas
+  - scipy
+  - scikit-learn
+  - scikit-image
+  - matplotlib
+  - seaborn
+  - numba
+  - pip:
+      - numpy==1.26.4
+      - torch==2.0.1
+      - torchvision==0.15.2
+      - pytorch-lightning==2.0.8
+      - opencv-python
+      - einops
+      - tqdm
+      - umap-learn
+      - annoy
+      - imageio

@@ -40,44 +40,42 @@ def read_lines(filename):
         lines = [line.rstrip() for line in file]
     return lines
 
-# 假设 gene_expr 是一个包含基因表达数据的 DataFrame
-# 基因表达数据预处理
 
 prefix = sys.argv[1]
 
 slice_img = Image.open(f"{prefix}he_rescaled.png")
 
 gene_names = read_lines(f'{prefix}gene-names.txt')
-# valid_cells = None
-# cols = []
-# for gene in gene_names:
-#     mask = load_image(f'{prefix}mask-small.png') > 0
+valid_cells = None
+cols = []
+for gene in gene_names:
+    mask = load_image(f'{prefix}mask-small.png') > 0
 
-#     #cnt = load_pickle(f'/data/guobaiyun/pythonproject/iStar/data/{dataset_name}/cnts-super/{gene}.pickle')
-#     cnt = load_pickle(f'{prefix}outputs/cnts_super_HIPT/{gene}.pickle')#cnts-super/cnts_super_HIPT
-#     #cnt = load_pickle(f'/data/guobaiyun/pythonproject/data/{dataset_name}/outs/pickle/{gene}.pickle')
-#     cnt[~mask] = 0
-#     # count_matrix[gene] = cnt.reshape(-1)
-#     flat = cnt.reshape(-1)
-#     if valid_cells is None:
-#         valid_cells = mask.reshape(-1) > 0
+    #cnt = load_pickle(f'/data/guobaiyun/pythonproject/iStar/data/{dataset_name}/cnts-super/{gene}.pickle')
+    cnt = load_pickle(f'{prefix}outputs/cnts_super_HIPT/{gene}.pickle')#cnts-super/cnts_super_HIPT
+    #cnt = load_pickle(f'/data/guobaiyun/pythonproject/data/{dataset_name}/outs/pickle/{gene}.pickle')
+    cnt[~mask] = 0
+    # count_matrix[gene] = cnt.reshape(-1)
+    flat = cnt.reshape(-1)
+    if valid_cells is None:
+        valid_cells = mask.reshape(-1) > 0
 
-#     cols.append(sp.csr_matrix(flat[valid_cells]).T)
+    cols.append(sp.csr_matrix(flat[valid_cells]).T)
 
-# X = sp.hstack(cols).tocsr()
+X = sp.hstack(cols).tocsr()
 
-#         # 构建 AnnData 并写入 HDF5 文件
-# adata = ad.AnnData(X=X)
-# adata.obs_names = [f"cell_{i}" for i in range(X.shape[0])]
-# adata.var_names = gene_names
-# coords = np.column_stack(np.where(mask))
-# adata.obs[['y', 'x']] = pd.DataFrame(coords, index=adata.obs_names)
+        # 构建 AnnData 并写入 HDF5 文件
+adata = ad.AnnData(X=X)
+adata.obs_names = [f"cell_{i}" for i in range(X.shape[0])]
+adata.var_names = gene_names
+coords = np.column_stack(np.where(mask))
+adata.obs[['y', 'x']] = pd.DataFrame(coords, index=adata.obs_names)
 
-# outdir = f'{prefix}analysis/'
-# #outdir = f'/data/guobaiyun/pythonproject/data/{dataset_name}/outs/analysis/'
-# #outdir = f'/data/guobaiyun/pythonproject/iStar/data/{dataset_name}/analysis/'
-# adata.write(f"{outdir}/adata.h5ad")
-# print("adata done\n")
+outdir = f'{prefix}analysis/'
+#outdir = f'/data/guobaiyun/pythonproject/data/{dataset_name}/outs/analysis/'
+#outdir = f'/data/guobaiyun/pythonproject/iStar/data/{dataset_name}/analysis/'
+adata.write(f"{outdir}/adata.h5ad")
+print("adata done\n")
 
 outdir = f'{prefix}analysis/'
 adata = sc.read_h5ad(f"{outdir}/adata.h5ad")

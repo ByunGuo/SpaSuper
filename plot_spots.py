@@ -7,27 +7,6 @@ from utils import load_image, load_tsv, read_lines, read_string
 from visual import plot_spots
 
 
-# def plot_spots(cnts, locs, underground, gene_names, radius, prefix):
-#     under_weight = 0.2
-#     cmap = plt.get_cmap('turbo')
-#     under = underground.mean(-1, keepdims=True)
-#     under = np.tile(under, 3)
-#     under -= under.min()
-#     under /= under.max() + 1e-12
-#     for k, name in enumerate(gene_names):
-#         x = cnts[:, k]
-#         x = x - x.min()
-#         x = x / (x.max() + 1e-12)
-#         img = under * under_weight
-#         for u, ij in zip(x, locs):
-#             lower = np.clip(ij - radius, 0, None)
-#             upper = np.clip(ij + radius, None, img.shape[:2])
-#             color = np.array(cmap(u)[:3]) * (1 - under_weight)
-#             img[lower[0]:upper[0], lower[1]:upper[1]] += color
-#         img = (img * 255).astype(np.uint8)
-#         save_image(img, f'{prefix}{name}.png')
-
-
 def plot_spots_multi(
         cnts, locs, gene_names, radius, img, prefix,
         disk_mask=True):
@@ -42,7 +21,7 @@ def plot_spots_multi(
 
 
 def main():
-    prefix = sys.argv[1]  # e.g. 'data/her2st/B1/'
+    prefix = sys.argv[1]
     factor = 16
 
     infile_cnts = f'{prefix}cnts.tsv'

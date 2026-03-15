@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-prefix=$1  # e.g. data/demo/
+prefix="/data/guobaiyun/pythonproject/prov-gigapath/Dataset/HBCHD_test/"  # e.g. data/demo/|$1
 
 device="cuda"  # "cuda" or "cpu"
 pixel_size=0.5  # desired pixel size for the whole analysis
@@ -22,23 +22,21 @@ python get_mask.py ${prefix}embeddings-hist.pickle ${prefix}mask-small.png
 # select most HVGs to predict
 python select_genes.py --n-top=${n_genes} "${prefix}cnts.tsv" "${prefix}gene-names.txt"
 
-## predict super-resolution gene expression
 # rescale coordinates and spot radius
 python rescale.py ${prefix} --locs --radius
 #compute pcc matrix across genes for cigc module
 python compute_pcc.py ${prefix}
 
 #pretrain transformer(align_embedding_HIPTreducedim_amp: if out of memory)
-python align_embedding_HIPTreducedim.py ${prefix}
+python crossmodal_alignment.py ${prefix}
 
-#_pccweight
-python impute_CLIPreducedim.py ${prefix}
+# predict super-resolution gene expression
+python impute.py ${prefix}
 
-##he-rescaled.png
+#he-rescaled.png
 python plot_spots.py ${prefix}
 
+#predition maps
 python plot_imputed_utils.py ${prefix}
-
-python cluster_adata.py ${prefix}
 
 

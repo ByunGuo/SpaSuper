@@ -60,13 +60,13 @@ def main():
 
     args = get_args()
 
-    pixel_size_raw = float(read_string(args.prefix+'pixel-size-raw.txt'))#if the size of each pixel in your he-raw.jpg is 0.2 um by 0.2 um, the value in your pixel-size-raw.txt should be 0.2
+    pixel_size_raw = float(read_string(args.prefix+'pixel-size-raw.txt'))#if the size of each pixel in your he-raw is 0.2 um by 0.2 um, the value in your pixel-size-raw.txt should be 0.2
     pixel_size = float(read_string(args.prefix+'pixel-size.txt'))
     scale = pixel_size_raw / pixel_size
 
     if args.image:
-        #img = load_omeimg(get_image_filename(args.prefix+'he-raw'))
-        img = load_image(get_image_filename(args.prefix+'he-raw'))
+        img = load_omeimg(get_image_filename(args.prefix+'he-raw'))
+        #img = load_image(get_image_filename(args.prefix+'he-raw'))
         img = img.astype(np.float32)
         print(f'Rescaling image (scale: {scale:.3f})...')
         t0 = time()
@@ -94,7 +94,7 @@ def main():
         save_tsv(locs, args.prefix+'locs.tsv')
 
     if args.radius:
-        radius = float(read_string(args.prefix+'radius-raw.txt'))#Number of pixels per spot radius in he-raw.jpg
+        radius = float(read_string(args.prefix+'radius-raw.txt'))#Number of pixels per spot radius in he-raw
         radius = radius * scale
         radius = np.round(radius).astype(int)
         write_string(radius, args.prefix+'radius.txt')
