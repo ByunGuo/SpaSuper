@@ -3,7 +3,7 @@
 ## A multimodal and cross-scale deep learning framework for the super-resolution reconstruction of spatial transcriptomics
 
 ## Overview
-<p align="center"> <img src="images/model_pipeline.svg" width="90%"> <br> <b>Figure:</b> Overview of the SpaSuper model architecture. </p>
+<p align="center"> <img src="images/model_pipeline.png" width="90%"> <br> <b>Figure:</b> Overview of the SpaSuper model architecture. </p>
 
 SpaSuper is a multimodal and cross-scale deep learning framework designed for the super-resolution reconstruction of spatial transcriptomics (ST) data. The framework integrates gene expression profiles, histological image features, and spatial information to reconstruct high-resolution spatial gene expression maps from lower-resolution spatial transcriptomics measurements.
 
