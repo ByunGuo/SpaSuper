@@ -184,3 +184,19 @@ def gene_search_GO(target_gene, outdir):
             except Exception as e:
                 print(f"Error reading {file}: {e}")
 
+def expression_diff(prefix, alpha=6):#for alpha selected
+    gene_data = pd.read_csv(f'{prefix}\cnts.tsv', sep='\t').drop(['spot'], axis=1).to_numpy()#Gene_Block
+    gene_data = torch.tensor(gene_data, dtype=torch.float32)
+    expr_mean = gene_data.mean(dim=1)
+    expr_mean = (expr_mean - expr_mean.mean()) / expr_mean.std()
+    expr_mean = expr_mean.sigmoid()
+    expr_matrix = expr_mean.unsqueeze(1).repeat(1, expr_mean.shape[0])  # [N, N]
+    expr_diff = expr_matrix - expr_matrix.T
+
+    expr_boost = torch.sigmoid(alpha * expr_diff)
+
+    range_diff = expr_boost.max() - expr_boost.min()
+    print(f"expression_diff std: {expr_diff.std().item()}")
+    print(f"expr_boost range: min={expr_boost.min().item():.4f}, max={expr_boost.max().item():.4f}, difference={range_diff.item():.4f}")
+    return expr_diff
+

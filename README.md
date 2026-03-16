@@ -57,7 +57,7 @@ Below is the expected input data structure. We provide HER2ST-A1 as a demo datas
 ### Required files:
 ```
 data_demo/HER2ST-A1/
-├── he-raw.tif            # Raw histology image (TIFF or JPG)
+├── he-raw.tif             # Raw histology image (TIFF or JPG)
 ├── cnts.tsv               # Gene expression count matrix
 ├── locs-raw.tsv           # Spot coordinates
 ├── pixel-size-raw.txt     # Pixel size in micrometers
