@@ -83,7 +83,7 @@ def write_metrics_to_tsv(metrics, filename, metric_order=None):
 
 ##function
 def compute_dist(path):
-    df = pd.read_csv(path, sep="\\\\t", header=0,
+    df = pd.read_csv(path, sep="\t", header=0,
                      index_col=0)  # , names=["id", "x", "y"]
 
 
