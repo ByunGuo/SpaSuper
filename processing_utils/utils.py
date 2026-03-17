@@ -56,7 +56,32 @@ def read_lines(filename):
         lines = [line.rstrip() for line in file]
     return lines
 
+def write_metrics_to_tsv(metrics, filename, metric_order=None):
+    model_names = list(metrics.keys())
+    gene_names = list(next(iter(metrics.values())).keys())
 
+    if metric_order is None:
+        metric_names = set()
+        for model_metrics in metrics.values():
+            for gene_metrics in model_metrics.values():
+                metric_names.update(gene_metrics.keys())
+        metric_names = list(metric_names)
+    else:
+        metric_names = metric_order
+
+    with open(filename, 'w') as file:
+        header = ['Gene'] + [f'{metric}_{model}' for metric in metric_names for model in model_names]
+        file.write('\t'.join(header) + '\n')
+
+        for gene_name in gene_names:
+            row = [gene_name]
+            for metric_name in metric_names:
+                for model_name in model_names:
+                    value = metrics[model_name][gene_name].get(metric_name, float('nan'))
+                    row.append(str(value))
+            file.write('\t'.join(row) + '\n')
+
+##function
 def compute_dist(path):
     df = pd.read_csv(path, sep="\\\\t", header=0,
                      index_col=0)  # , names=["id", "x", "y"]
@@ -199,4 +224,81 @@ def expression_diff(prefix, alpha=6):#for alpha selected
     print(f"expression_diff std: {expr_diff.std().item()}")
     print(f"expr_boost range: min={expr_boost.min().item():.4f}, max={expr_boost.max().item():.4f}, difference={range_diff.item():.4f}")
     return expr_diff
+
+def cnts_to_pickle(count_path, spatial_path):#original datasets for criteria
+    count_matrix = pd.read_csv(count_path, sep='\t')
+    count_matrix = count_matrix.drop(['cell'], axis=1)
+    gene_names = read_lines('./Xenium/outs/gene-names.txt')
+
+    spatial_matrix = pd.read_csv(spatial_path, sep='\t')
+    spatial_matrix = spatial_matrix.drop(['cell'], axis=1)
+    positions = spatial_matrix.to_numpy()#.drop(['cell'], axis=1)
+    positions = positions.astype(int)
+
+    image = imread('./Xenium/HE/CytAssist_FFPE_Human_Breast_Cancer_tissue_image.tif')
+    for gn in gene_names:
+        img = np.zeros(image.shape[:2])
+        for l in range(positions.shape[0]):
+            gene = count_matrix[gn]
+            img[positions[l, 1], positions[l, 0]] = gene[l]
+        non_zero_count = np.count_nonzero(img)
+
+        pickle_file = f'./Xenium/outs/{gn}.pickle'
+        with open(pickle_file, 'wb') as f:
+            pickle.dump(img, f)
+        print(gn)
+
+def all_criteria():#extend to multiple baselines
+    from skimage.metrics import structural_similarity as ssim
+    from skimage.metrics import peak_signal_noise_ratio as psnr
+    from scipy.stats import pearsonr
+
+    def rmse(prediction, target):
+        return np.sqrt(np.mean((prediction - target) ** 2))
+
+    gene_names = read_lines('./gene-names.txt')
+    metrics = {}
+    for gn in gene_names:
+        metrics['SpaSuper'] = {}
+
+    for gn in gene_names:
+
+        target = load_pickle(f'Xenium/outs/{gn}.pickle')
+        prediction_i = load_pickle(f'./outputs/cnts_super_HIPT/{gn}.pickle')
+        models = {
+            "SpaSuper": prediction_i,
+
+        }
+
+        mask = target > 0
+        target[~mask] = 0
+        target -= np.nanmin(target)
+        target /= np.nanmax(target) + 1e-12
+        non_nan_count_t = np.count_nonzero(~np.isnan(target))
+        for model_name, prediction in models.items():
+            # print(gn)
+            prediction[~mask] = 0
+            non_nan_count = np.count_nonzero(~np.isnan(prediction))
+
+            prediction -= np.nanmin(prediction)
+            prediction /= np.nanmax(prediction) + 1e-12
+
+            prediction = np.nan_to_num(prediction, nan=0.0)
+
+            rmse_value = rmse(prediction, target)
+            ssim_value = ssim(target, prediction, data_range=prediction.max() - prediction.min())
+            psnr_value = psnr(target, prediction, data_range=prediction.max() - prediction.min())
+            pcc_value = pearsonr(target[~np.isnan(target)], prediction[~np.isnan(prediction)])[0] if not np.isnan(
+                target).all() and not np.isnan(prediction).all() else float('nan')
+
+            metrics[model_name][gn] = {
+                'RMSE': rmse_value,
+                'SSIM': ssim_value,
+                'PSNR': psnr_value,
+                'PCC': pcc_value
+            }
+        print(gn)
+
+    metric_order = ['PCC', 'RMSE', 'SSIM', 'PSNR']
+    write_metrics_to_tsv(metrics, './evaluation.tsv', metric_order)
 
