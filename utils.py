@@ -90,7 +90,7 @@ def load_mask(filename, verbose=True):
 def save_image(img, filename):
     mkdir(filename)
     Image.fromarray(img).save(filename)
-    print(filename)
+    #print(filename)
 
 
 def read_lines(filename):
@@ -119,14 +119,14 @@ def save_pickle(x, filename):
     mkdir(filename)
     with open(filename, 'wb') as file:
         pickle.dump(x, file)
-    print(filename)
+    #print(filename)
 
 
 def load_pickle(filename, verbose=True):
     with open(filename, 'rb') as file:
         x = pickle.load(file)
-    if verbose:
-        print(f'Pickle loaded from {filename}')
+    # if verbose:
+    #     print(f'Pickle loaded from {filename}')
     return x
 
 

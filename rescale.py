@@ -65,8 +65,11 @@ def main():
     scale = pixel_size_raw / pixel_size
 
     if args.image:
-        img = load_omeimg(get_image_filename(args.prefix+'he-raw'))
-        #img = load_image(get_image_filename(args.prefix+'he-raw'))
+        image_filename = get_image_filename(args.prefix+'he-raw')
+        if image_filename.lower().endswith(('.tif', '.tiff')):
+            img = load_omeimg(image_filename)
+        else:
+            img = load_image(image_filename)
         img = img.astype(np.float32)
         print(f'Rescaling image (scale: {scale:.3f})...')
         t0 = time()

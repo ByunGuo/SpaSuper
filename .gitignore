@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+.DS_Store
+
+Dataset/
+outputs*/
+results/
+checkpoints/*.pth
+
+**/evaluation.tsv
+**/evaluation_summary.tsv
+**/bin_analysis/
+**/figures/
+**/cnts_super_HIPT/
+**/cnts_super_plot/

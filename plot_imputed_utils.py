@@ -12,7 +12,6 @@ def plot_super(
         x, outfile, underground=None, truncate=None):
 
     x = x.copy()
-    non_zero_count = np.count_nonzero(x)
     mask = np.isfinite(x)
 
     if truncate is not None:
@@ -22,8 +21,6 @@ def plot_super(
     #normalise(0-1)
     x -= np.nanmin(x)
     x /= np.nanmax(x) + 1e-12
-    m = np.nanmax(x)
-    non_z_count = np.count_nonzero(x)
     cmap = plt.get_cmap('turbo')
     # cmap = cmap_turbo_truncated
     if underground is not None:
@@ -44,16 +41,13 @@ def main():
     prefix = f'{file}outputs/'
     gene_names = read_lines(f'{file}gene-names.txt')#gene-names\top_genes_cv
 
-    mask = load_image(f'{file}mask-small.png') > 0#shape mask
-    nonzero_count = np.count_nonzero(mask)
-    print(nonzero_count)
+    mask = load_image(f'{file}mask-small.png', verbose=False) > 0#shape mask
 
     for gn in gene_names:
         cnts = load_pickle(f'{prefix}/cnts_super_HIPT/{gn}.pickle')
         cnts = cnts.astype(np.float64)
         # mask = resize(mask, shape)
         cnts[~mask] = np.nan
-        non_nan_count = np.count_nonzero(~np.isnan(cnts))
         plot_super(cnts, f'{prefix}/cnts_super_plot/{gn}.png')
 
 

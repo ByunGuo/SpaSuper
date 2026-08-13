@@ -1,490 +1,502 @@
-from PIL import Image
-from torchvision import transforms
-import os
-from os import makedirs
-from os.path import join
-import matplotlib.pyplot as plt
 import json
-import logging
+import os
+import random
+import sys
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
-import sys
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
-from sklearn.neighbors import NearestNeighbors
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+from torch.utils.data import DataLoader, Dataset, Subset
+from tqdm import tqdm
 
-from utils import get_locs, get_disk_mask, read_string, get_embeddings
-
-
-if torch.cuda.is_available():
-        device = torch.device("cuda")
-        print("CUDA is available! Using GPU.")
-else:
-    device = torch.device("cpu")
-    print("CUDA is not available. Using CPU.")
+from train import (
+    ALIGNMENT_VERSION, LOCAL_NEIGHBOR_OFFSETS, LocalTransformer,
+)
+from utils import get_disk_mask, get_embeddings, get_locs, read_string
 
 
+# A2 reason: dense inference consumes individual cell embeddings, so alignment
+# includes a weak cell-level consistency term in addition to the spot objective.
+# A4 retains this simple objective; the later A5 top-k and A6 gene-MIL branches
+# are intentionally not part of the final model.
+CELL_CONSISTENCY_WEIGHT = 0.10
 
-# ------------------
-# preprocess
-# ------------------
+
+def set_seed(seed):
+    # A1 reason: the previous alignment checkpoint had no reproducible seed or
+    # provenance. Alignment targets, split, and optimization must be repeatable.
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def read_gene_names(path):
+    with open(path) as handle:
+        return [line.strip() for line in handle if line.strip()]
+
+
+def spatial_validation_split(locs, validation_fraction, tile_size, seed):
+    # A1 reason: checkpoint selection on the training loss cannot detect a
+    # representation that memorizes local spots. Hold out complete spatial
+    # tiles so validation measures transfer to unseen tissue regions.
+    tile_coords = np.floor_divide(locs, tile_size)
+    _, tile_ids = np.unique(tile_coords, axis=0, return_inverse=True)
+    unique_tiles = np.unique(tile_ids)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(unique_tiles)
+    n_validation_tiles = max(
+            1, int(round(len(unique_tiles) * validation_fraction)))
+    validation_tiles = unique_tiles[:n_validation_tiles]
+    validation_mask = np.isin(tile_ids, validation_tiles)
+    validation_indices = np.flatnonzero(validation_mask)
+    training_indices = np.flatnonzero(~validation_mask)
+    if len(training_indices) < 2 or len(validation_indices) < 2:
+        raise ValueError(
+                "Spatial alignment split produced too few train/validation "
+                f"spots: train={len(training_indices)}, "
+                f"validation={len(validation_indices)}.")
+    return training_indices, validation_indices
+
+
+def prepare_fixed_gene_targets(
+        counts, morphology_summary, training_indices, output_dim,
+        target_sum=1e4, image_components=128):
+    # A1 reason: the previous jointly trained gene Transformer defined its own
+    # positives and was discarded after alignment. A fixed expression target
+    # forces every useful gradient into the image encoder.
+    counts = np.asarray(counts, dtype=np.float32)
+    library_size = counts.sum(axis=1, keepdims=True)
+    normalized = counts / np.maximum(library_size, 1e-8) * target_sum
+    log_expression = np.log1p(normalized)
+
+    train_expression = log_expression[training_indices]
+    gene_mean = train_expression.mean(axis=0, keepdims=True)
+    gene_std = train_expression.std(axis=0, keepdims=True)
+    standardized = (log_expression - gene_mean) / np.maximum(gene_std, 1e-6)
+
+    # Shared-target reason: expression-only PCA selects directions with large
+    # expression variance even when morphology cannot predict them. Fit a fixed
+    # train-only morphology basis, then use the right singular vectors of the
+    # image-expression cross-covariance as expression target directions.
+    image_scaler = StandardScaler()
+    train_morphology = image_scaler.fit_transform(
+            morphology_summary[training_indices])
+    image_components = min(
+            image_components, train_morphology.shape[0] - 1,
+            train_morphology.shape[1])
+    if image_components < output_dim:
+        raise ValueError(
+                "Shared-target image PCA must retain at least output_dim "
+                f"components, got {image_components} < {output_dim}.")
+    image_pca = PCA(
+            n_components=image_components, svd_solver="randomized",
+            random_state=0)
+    image_pca.fit(train_morphology)
+    train_image = image_pca.transform(train_morphology)
+    cross_covariance = (
+            train_image.T @ standardized[training_indices]
+            / max(1, len(training_indices) - 1))
+    _, singular_values, expression_directions_t = np.linalg.svd(
+            cross_covariance, full_matrices=False)
+    expression_directions = expression_directions_t[:output_dim].T
+    targets = (standardized @ expression_directions).astype(np.float32)
+    targets /= np.maximum(np.linalg.norm(targets, axis=1, keepdims=True), 1e-8)
+    metadata = {
+        "method": "train_only_image_expression_cross_covariance_svd",
+        "target_sum": target_sum,
+        "target_components": output_dim,
+        "morphology_summary": "center_disk_mean_plus_neighbor_minus_center",
+        "morphology_summary_dim": int(morphology_summary.shape[1]),
+        "image_pca_components": int(image_components),
+        "image_pca_explained_variance_ratio_sum": float(
+                image_pca.explained_variance_ratio_.sum()),
+        "cross_covariance_singular_values": singular_values[:output_dim].tolist(),
+        "gene_standardization_fit_on_training_spots_only": True,
+        "shared_directions_fit_on_training_spots_only": True,
+    }
+    target_state = {
+        "expression_directions": expression_directions.astype(np.float32),
+        "image_scaler_mean": image_scaler.mean_.astype(np.float32),
+        "image_scaler_scale": image_scaler.scale_.astype(np.float32),
+        "image_pca_mean": image_pca.mean_.astype(np.float32),
+        "image_pca_components": image_pca.components_.astype(np.float32),
+        "cross_covariance_singular_values": singular_values.astype(np.float32),
+    }
+    return targets, metadata, target_state
+
+
+def summarize_spot_morphology(image_patches, neighbor_patches):
+    """Fixed spot summary used only to identify the shared target subspace."""
+
+    center_mean = image_patches.mean(axis=1)
+    neighbor_mean = neighbor_patches.mean(axis=(1, 2))
+    return np.concatenate(
+            [center_mean, neighbor_mean - center_mean], axis=1)
+
+
+def build_spot_pixel_neighborhoods(image, locs, mask):
+    # A1 reason: pretraining must consume the same local pixels, in the same
+    # order, as SpaSuper spot training and dense inference. The old code used
+    # KNN spots roughly eight pixels away and therefore trained another task.
+    shape = np.asarray(mask.shape)
+    center = shape // 2
+    bounds = np.stack([-center, shape - center], axis=-1)
+    padded = np.pad(image, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    n_cells = int(mask.sum()) if not mask.all() else int(mask.size)
+    center_patches = np.empty(
+            (len(locs), n_cells, image.shape[-1]), dtype=np.float32)
+    neighbor_patches = np.empty(
+            (len(locs), len(LOCAL_NEIGHBOR_OFFSETS), n_cells,
+             image.shape[-1]), dtype=np.float32)
+
+    for spot_index, location in enumerate(locs):
+        row, col = int(location[0]) + 1, int(location[1]) + 1
+        patch = padded[
+                row+bounds[0, 0]:row+bounds[0, 1],
+                col+bounds[1, 0]:col+bounds[1, 1]]
+        center_patches[spot_index] = (
+                patch.reshape(-1, patch.shape[-1])
+                if mask.all() else patch[mask])
+
+        for neighbor_index, (d_row, d_col) in enumerate(LOCAL_NEIGHBOR_OFFSETS):
+            neighbor_patch = padded[
+                    row+bounds[0, 0]+d_row:row+bounds[0, 1]+d_row,
+                    col+bounds[1, 0]+d_col:col+bounds[1, 1]+d_col]
+            neighbor_patches[spot_index, neighbor_index] = (
+                    neighbor_patch.reshape(-1, neighbor_patch.shape[-1])
+                    if mask.all() else neighbor_patch[mask])
+
+    return center_patches, neighbor_patches
+
+
 class MultiModalDataset(Dataset):
-    def __init__(self, gene_data, image_data, locs, radius, k_neighbors):
-        self.gene_data = torch.tensor(gene_data, dtype=torch.float32)
-        mask = get_disk_mask(radius)
-        x, h_set = get_patches_flat(image_data, locs, mask, k_neighbors)
-        self.image_data = x
+    def __init__(self, gene_targets, image_data, h_set):
+        self.gene_targets = torch.as_tensor(gene_targets, dtype=torch.float32)
+        self.image_data = image_data
         self.h_set = h_set
-        
 
     def __len__(self):
-        return len(self.gene_data)
+        return len(self.gene_targets)
 
-    def __getitem__(self, idx):
-        return self.gene_data[idx], self.image_data[idx], self.h_set[idx]
-
-
-def get_patches_flat(img, locs, mask, k_neighbors):
-    shape = np.array(mask.shape)
-    center = shape // 2
-    r = np.stack([-center, shape-center], -1)  # offset
-    x_list = []
-    x_neigh_list = []
-
-    model = NearestNeighbors(n_neighbors=k_neighbors)
-    model.fit(locs)
-    _, indices = model.kneighbors(locs)
-    for s in locs:
-        patch = img[
-                s[0]+r[0][0]:s[0]+r[0][1],
-                s[1]+r[1][0]:s[1]+r[1][1]]
-        if mask.all():
-            x = patch
-        else:
-            x = patch[mask]
-        x_list.append(x)
-    x_list = np.stack(x_list)
-
-    for i in range(len(x_list)):
-        idx = indices[i]
-        x_neigh = x_list[idx]
-        x_neigh_list.append(x_neigh)
-    x_neigh_array = np.array(x_neigh_list)
-    return x_list, x_neigh_array
-
-
-def build_knn_set(hp, image_loc, k_neighbors):
-    model = NearestNeighbors(n_neighbors=k_neighbors)
-    model.fit(image_loc)
-    distances, indices = model.kneighbors(image_loc)
-    h_list = []
-    h_set = [None] * k_neighbors
-    for col_index in range(hp.shape[0]):
-        for i in range(k_neighbors):
-            h_set[i] = hp[indices[col_index][i]]
-        h_list.append(h_set)
-    h_array = np.array(h_list)
-    return h_array
-
-# ------------------
-# expression encoder
-# ------------------
-class SpotGeneEmbeddingTransformer(nn.Module):
-    def __init__(self, gene_dim, embed_dim, num_heads=5, num_layers=2):
-        super(SpotGeneEmbeddingTransformer, self).__init__()
-        self.fc1 = nn.Linear(gene_dim, embed_dim)
-        encoder_layer = nn.TransformerEncoderLayer(d_model=embed_dim, nhead=num_heads)
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-
-    def forward(self, x):
-        x = self.fc1(x)  # embed_dim
-        x = self.transformer(x.unsqueeze(1)).squeeze(1)
-        return x
-
-# ------------------
-# Spatial encoder
-# ------------------
-class LocalTransformer(nn.Module):
-    def __init__(self, image_input_dim, hidden_dim, num_heads, num_layers):
-        super().__init__()
-        self.cls_token = nn.Parameter(torch.randn(1, 1, image_input_dim)* 0.01)
-        encoder_layer = nn.TransformerEncoderLayer(d_model=image_input_dim, nhead=num_heads)#, dim_feedforward=feedforward_dim
-        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
-        self.layer_norm = nn.LayerNorm(image_input_dim)
-        self.output_proj = nn.Linear(image_input_dim, hidden_dim)
-        
-
-    def forward(self, hp, h_k):
-
-        hp_expanded = hp.unsqueeze(1)
-        sp = torch.cat((hp_expanded, h_k), dim=1)
-        sp = sp.permute(1, 0, 2)
-
-        cls_tokens = self.cls_token.expand(hp.size(0), -1, -1)#(batch_size, 1, hidden_dim)
-        cls_tokens = cls_tokens.permute(1, 0, 2)
-        x = torch.cat([cls_tokens, sp], dim=0)
-
-        #print(torch.cuda.memory_allocated() / 1024**2, "MB before transformer")
-        x = self.transformer(x)
-        # print(torch.cuda.memory_allocated() / 1024**2, "MB after transformer")
-        x = self.layer_norm(x)    
-
-        cls_output = x[0, :, :]  # [CLS], shape: (batch_size, hidden_dim)
-        out = self.output_proj(cls_output)
-        return out
-    
-def get_pos_neg_indices(hg, expr_mean, alpha, n_pos=5, n_neg=5):
-    """
-    Select the n_pos most similar positive pairs and the n_neg least similar negative
-    pairs from hg for each anchor based on similarity (excluding itself).
-
-    Args:
-        hg: Tensor of shape [N, D], normalized gene embeddings.
-        n_pos: Number of positive pairs.
-        n_neg: Number of negative pairs.
-
-    Returns:
-        pos_indices: List of lists, indices of positive pairs for each anchor.
-        neg_indices: List of lists, indices of negative pairs for each anchor.
-    """
-    hg = F.normalize(hg, dim=-1, eps=1e-8)#, eps=1e-8
-
-    if torch.isnan(hg).any():
-        print("Input hg contains NaN!")
-
-    if (hg.norm(dim=1) == 0).any():
-        print("There exist rows with all zeros!")
-
-    sim_matrix = torch.mm(hg, hg.T)
-    if torch.isnan(sim_matrix).any():
-        print("sim_matrix contains NaN!")
-    
-    if torch.isinf(sim_matrix).any():
-        print("Similarity matrix contains ±inf!")
-    
-    # Expression weight matrix modulation (broadcasting)
-    expr_matrix = expr_mean.unsqueeze(1).repeat(1, expr_mean.shape[0])  # [N, N]
-    expr_diff = expr_matrix - expr_matrix.T  # [i,j] = expr[i] - expr[j]
-    
-    # Expression modulation strategy (boost high-expression positives; suppress low-expression negatives)
-    expr_boost = torch.sigmoid(alpha * expr_diff)  # High relative expression → value close to 1, otherwise ~0.5
-    adjusted_sim = sim_matrix * expr_boost  # Soft similarity modulation
-    # print(f"Expression difference std: {expr_diff.std().item()}")
-    # print(f"expr_boost range: min={expr_boost.min().item():.4f}, max={expr_boost.max().item():.4f}")
-   
-    N = hg.size(0)
-    pos_indices = []
-    neg_indices = []
-
-    local_diff_list = []
-    global_sims = []
-    for i in range(N):
-        sims = adjusted_sim[i].clone()#sim_matrix
-        
-        sims[i] = -float('inf')
-
-        valid_sims = sims[sims != -float('inf')]
-
-        if valid_sims.numel() == 0:
-            continue
-
-        valid_num = (sims != -float('inf')).sum().item()
-        k_pos = min(n_pos, valid_num)
-        k_neg = min(n_neg, valid_num)
-        # last batch adjustment
-        if k_pos == valid_num:
-            k_pos = 3
-            k_neg = 5
-
-        if k_neg == valid_num:
-
-            k_pos = 3
-            k_neg = 5
-
-        top_pos = torch.topk(sims, k=k_pos, largest=True).indices.tolist()
-        top_neg = torch.topk(sims, k=k_neg, largest=False).indices.tolist()
-
-        pos_indices.append(top_pos)
-        neg_indices.append(top_neg)
-
-    # all_sims = torch.cat(global_sims)
-    # avg_diff = sum(local_diff_list) / len(local_diff_list)
-
-    # print("\n=== Global cosine similarity statistics of expression vectors ===")
-    # print(f"Global max_sim: {all_sims.max().item():.4f}")
-    # print(f"Global min_sim: {all_sims.min().item():.4f}")
-    # print(f"Global mean:    {all_sims.mean().item():.4f}")
-    # print(f"Global std:     {all_sims.std().item():.4f}")
-    # print(f"Average difference (avg_diff): {avg_diff:.4f}")
-
-    return pos_indices, neg_indices
-
-def get_heg_mask(y_true):
-    top_k = int(y_true.shape[1] * 0.1)
-    #print(top_k)
-    gene_mean = y_true.mean(dim=0)  # shape [G]
-    #print(f'gene_mean, {gene_mean.shape}')
-    topk = torch.topk(gene_mean, top_k)
-    heg_mask = torch.zeros_like(gene_mean, dtype=torch.bool)
-    heg_mask[topk.indices] = True
-    #print(f'heg_mask, {heg_mask.shape}')
-    return heg_mask
-
-class ContrastiveLoss(nn.Module):  
-    def __init__(self, temperature=0.1):
-        super().__init__()
-        self.tau = temperature
-
-    def forward(self, hg, hcp):
-        """
-        hg: gene embeddings [N, D]
-        hcp: contextualized image embeddings [N, D]
-        """
-        # Normalized embedding
-        hg = F.normalize(hg, dim=-1)#range(-1,1)
-        hcp = F.normalize(hcp, dim=-1)
-
-        # Calculate the similarity matrix [N, N]
-        sim_matrix = torch.mm(hg, hcp.T)  # (N, N)
-
-        ##contrasive loss
-        labels = torch.arange(hg.size(0)).to(hg.device)  # positve pair
-
-        # Gene -> Path L_{gene|path}
-        logits_g2p = sim_matrix / self.tau
-        loss_g2p = F.cross_entropy(logits_g2p, labels)
-
-        # Path -> Gene L_{path|gene}
-        logits_p2g = sim_matrix.T / self.tau
-        loss_p2g = F.cross_entropy(logits_p2g, labels)
-        total_loss = loss_g2p + loss_p2g
-        return total_loss
-    
-# ------------------
-# cross-modal alignment
-# ------------------
-class MultiPairContrastiveLoss(nn.Module):
-    def __init__(self, temperature=0.1):
-        super().__init__()
-        self.tau = temperature
-
-    def forward(self, hg, hcp, pos_indices, neg_indices, h_weight):
-        """
-        hg: [N, D] gene embeddings
-        hcp: [N, D] image/contextual embeddings
-        pos_indices: list of lists, e.g. [[1, 4], [0, 2], ...] — index of positives for each i
-        neg_indices: list of lists — index of negatives for each i
-        """
-        hg = F.normalize(hg, dim=-1)
-        hcp = F.normalize(hcp, dim=-1)
-
-        loss = 0.0
-        total_loss = 0.0
-        N = hg.size(0)
-        for i in range(N):
-            # Gene -> Path L_{gene|path}
-            anchor_g = hg[i]
-            pos_hcp = hcp[pos_indices[i]]  # [n_pos, D]
-            neg_hcp = hcp[neg_indices[i]]  # [n_neg, D]
-
-            sim_pos = torch.matmul(pos_hcp, anchor_g) / self.tau  # [n_pos]
-            sim_neg = torch.matmul(neg_hcp, anchor_g) / self.tau  # [n_neg]
-
-            numerator = torch.exp(sim_pos).sum()
-            denominator = numerator + torch.exp(sim_neg).sum()
-            loss_g = -torch.log(numerator / denominator)
-            
-
-            # Path -> Gene L_{path|gene}
-            anchor_c = hcp[i]
-            pos_hg = hg[pos_indices[i]]
-            neg_hg = hg[neg_indices[i]]
-
-            sim_pos_c = torch.matmul(pos_hg, anchor_c) / self.tau  # [n_pos]
-            sim_neg_c = torch.matmul(neg_hg, anchor_c) / self.tau  # [n_neg]
-
-            numerator_c = torch.exp(sim_pos_c).sum()
-            denominator_c = numerator_c + torch.exp(sim_neg_c).sum()
-            loss_c = -torch.log(numerator_c / denominator_c)
-
-            #loss += (loss_g + loss_c) / 2
-
-            sample_loss = ((loss_g + loss_c) / 2) * h_weight[i]
-            total_loss += sample_loss
-        
-        return total_loss / N  # mean loss
-    
-class MultiPairContrastiveLoss_onlyneg(nn.Module):
-    def __init__(self, temperature=0.1):
-        super().__init__()
-        self.tau = temperature
-
-    def forward(self, hg, hcp, pos_indices, neg_indices):
-        hg = F.normalize(hg, dim=-1)
-        hcp = F.normalize(hcp, dim=-1)
-
-        loss = 0.0
-        N = hg.size(0)
-        for i in range(N):
-            anchor_g = hg[i]
-            neg_hcp = hcp[neg_indices[i]]  # [n_neg, D]
-
-            # Gene -> Path：只拉远负对
-            sim_neg = torch.matmul(neg_hcp, anchor_g) / self.tau  # [n_neg]
-            loss_g = torch.logsumexp(sim_neg, dim=0)  # log(∑ exp(sim_neg))
-
-            anchor_c = hcp[i]
-            neg_hg = hg[neg_indices[i]]
-
-            # Path -> Gene：只拉远负对
-            sim_neg_c = torch.matmul(neg_hg, anchor_c) / self.tau  # [n_neg]
-            loss_c = torch.logsumexp(sim_neg_c, dim=0)
-
-            loss += (loss_g + loss_c) / 2
-
-        return loss / N
-
-def cross_entropy(preds, targets, reduction='none'):
-    log_softmax = nn.LogSoftmax(dim=-1)
-    loss = (-targets * log_softmax(preds)).sum(1)
-    if reduction == "none":
-        return loss
-    elif reduction == "mean":
-        return loss.mean()
-class ContrastiveLoss_BLEEP(nn.Module):
-    def __init__(self, temperature=0.1):
-        super().__init__()
-        self.tau = temperature
-
-    def forward(self, hg, hcp):
-        logits = (hg @ hcp.T) / self.tau
-        images_similarity = hcp @ hcp.T
-        spots_similarity = hg @ hg.T
-        targets = F.softmax(
-            ((images_similarity + spots_similarity) / 2) / self.tau, dim=-1
+    def __getitem__(self, index):
+        return (
+            self.gene_targets[index],
+            self.image_data[index],
+            self.h_set[index],
         )
-        spots_loss = cross_entropy(logits, targets, reduction='none')
-        images_loss = cross_entropy(logits.T, targets.T, reduction='none')
-        loss =  (images_loss + spots_loss) / 2.0 # shape: (batch_size)
-        return loss.mean()
-    
-# ------------------
-# main module
-# ------------------
-class cross_alignment(nn.Module):
-    def __init__(self, gene_input_dim, image_input_dim, hidden_dim, num_heads, num_layers):
+
+
+def encode_spot_histology(local_transformer, image_data, h_set):
+    return encode_spot_histology_cells(
+            local_transformer, image_data, h_set).mean(dim=1)
+
+
+def encode_spot_histology_cells(local_transformer, image_data, h_set):
+    # A3 reason: downstream dense prediction consumes each cell embedding
+    # separately. Expose those embeddings inside alignment training so they can
+    # receive a weak direct constraint instead of being supervised only through
+    # a spot mean in which arbitrary cell errors can cancel.
+    image_data = image_data.permute(1, 0, 2)
+    h_set = h_set.permute(2, 0, 1, 3)
+    cell_embeddings = []
+    for cell_index in range(image_data.shape[0]):
+        cell_embeddings.append(local_transformer(
+                image_data[cell_index], h_set[cell_index]))
+    return torch.stack(cell_embeddings, dim=1)
+
+
+def same_spot_contrastive_loss(image_embedding, gene_target, temperature):
+    # A1 reason: the diagonal is the only biologically certain positive pair.
+    # The old loss excluded the same spot and used positives selected by the
+    # jointly changing gene encoder itself.
+    image_embedding = F.normalize(image_embedding, dim=-1, eps=1e-8)
+    gene_target = F.normalize(gene_target, dim=-1, eps=1e-8)
+    logits = image_embedding @ gene_target.T / temperature
+    labels = torch.arange(logits.shape[0], device=logits.device)
+    return 0.5 * (
+            F.cross_entropy(logits, labels)
+            + F.cross_entropy(logits.T, labels))
+
+
+def cell_consistency_loss(cell_embedding, gene_target):
+    # A2 reason: every cell inside a Visium spot shares only a weak spot-level
+    # label. Cosine consistency constrains direction without forcing each cell
+    # to reproduce the spot's expression magnitude.
+    cell_embedding = F.normalize(cell_embedding, dim=-1, eps=1e-8)
+    gene_target = F.normalize(gene_target, dim=-1, eps=1e-8)
+    matched_cosine = torch.einsum(
+            "bcd,bd->bc", cell_embedding, gene_target)
+    return 1.0 - matched_cosine.mean()
+
+
+class CrossAlignment(nn.Module):
+    def __init__(
+            self, image_input_dim, hidden_dim, num_heads, num_layers,
+            temperature):
         super().__init__()
-        self.gene_encoder = SpotGeneEmbeddingTransformer(gene_input_dim, hidden_dim)#frozen(gwt data)
-        self.local_transformer = LocalTransformer(image_input_dim, hidden_dim, num_heads, num_layers)
-        self.contrastive_loss = MultiPairContrastiveLoss()#ContrastiveLoss/MultiPairContrastiveLoss/ContrastiveLoss_BLEEP
+        self.local_transformer = LocalTransformer(
+                image_input_dim, hidden_dim, num_heads, num_layers)
+        self.temperature = float(temperature)
+        self.cell_consistency_weight = CELL_CONSISTENCY_WEIGHT
 
-    def forward(self, gene_data, image_data, h_set):
-        expr_mean = gene_data.mean(dim=1)
-        expr_mean = (expr_mean - expr_mean.mean()) / expr_mean.std()
-        expr_mean = expr_mean.sigmoid() 
+    def encode_image(self, image_data, h_set):
+        return encode_spot_histology(
+                self.local_transformer, image_data, h_set)
 
-        h_mask = get_heg_mask(gene_data)
-        heg_expr = gene_data[:, h_mask]
-        h_weight = heg_expr.mean(dim=1).clamp(min=1e-3)
+    def forward(self, gene_target, image_data, h_set):
+        cell_embedding = encode_spot_histology_cells(
+                self.local_transformer, image_data, h_set)
+        image_embedding = cell_embedding.mean(dim=1)
+        spot_loss = same_spot_contrastive_loss(
+                image_embedding, gene_target, self.temperature)
+        cell_loss = cell_consistency_loss(cell_embedding, gene_target)
+        return spot_loss + self.cell_consistency_weight * cell_loss
 
-        hg = self.gene_encoder(gene_data)#gene_data
-        hp = image_data
 
-        h_k = h_set
-        
-        hp = hp.permute(1, 0, 2)
-        h_k = h_k.permute(2, 0, 1, 3)
-        hcp_set = []
-        for i in range(hp.shape[0]):
-            hp_cell = hp[i]
-            h_k_cell = h_k[i]
-            hcp_set_cell = self.local_transformer(hp_cell, h_k_cell)
-            hcp_set.append(hcp_set_cell)
-        
-        hcp_set_cat = torch.stack(hcp_set)
-        hcp_set_cat = hcp_set_cat.permute(1, 0, 2)
-        
-        hcp = hcp_set_cat.mean(1)
+def evaluate_alignment(model, loader, device):
+    model.eval()
+    image_embeddings = []
+    gene_targets = []
+    cell_consistency_sum = 0.0
+    n_validation_spots = 0
+    with torch.no_grad():
+        for gene_target, image_data, h_set in loader:
+            cell_embedding = encode_spot_histology_cells(
+                    model.local_transformer, image_data.to(device),
+                    h_set.to(device))
+            image_embeddings.append(cell_embedding.mean(dim=1).cpu())
+            gene_targets.append(gene_target.cpu())
+            batch_size = len(gene_target)
+            cell_consistency_sum += float(
+                    cell_consistency_loss(
+                            cell_embedding,
+                            gene_target.to(device)).item()) * batch_size
+            n_validation_spots += batch_size
 
-        alpha = 6#expr_boost factor
-        pos_idx, neg_idx = get_pos_neg_indices(hg, expr_mean, alpha, n_pos=30, n_neg=50)
+    image_embedding = F.normalize(torch.cat(image_embeddings), dim=-1)
+    gene_target = F.normalize(torch.cat(gene_targets), dim=-1)
+    logits = image_embedding @ gene_target.T / model.temperature
+    labels = torch.arange(logits.shape[0])
+    loss = 0.5 * (
+            F.cross_entropy(logits, labels)
+            + F.cross_entropy(logits.T, labels)).item()
+    ranking = torch.argsort(logits, dim=1, descending=True)
+    top1 = float((ranking[:, 0] == labels).float().mean().item())
+    top5 = float((ranking[:, :5] == labels[:, None]).any(dim=1).float().mean().item())
+    matched_cosine = float((image_embedding * gene_target).sum(dim=1).mean().item())
+    cell_consistency = (
+            cell_consistency_sum / max(1, n_validation_spots))
+    return {
+        "loss": loss,
+        "objective": (
+                loss
+                + model.cell_consistency_weight * cell_consistency),
+        "cell_consistency": cell_consistency,
+        "top1": top1,
+        "top5": top5,
+        "matched_cosine": matched_cosine,
+    }
 
-        loss = self.contrastive_loss(hg, hcp, pos_idx, neg_idx, h_weight)#
-        return loss
+
+def main():
+    config = {
+        # Keep A4's original capacity; only target construction changes.
+        "hidden_dim": 50,
+        "num_heads": 4,
+        "num_layers": 2,
+        "temperature": 0.1,
+        "lr": 1e-4,
+        "weight_decay": 1e-4,
+        "batch_size": 256,
+        "epochs": 100,
+        "patience": 15,
+        "validation_fraction": 0.10,
+        "validation_tile_size": 64,
+        "seed": 0,
+    }
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: python crossmodal_alignment.py DATASET_PREFIX")
+
+    prefix = sys.argv[1].rstrip(os.sep) + os.sep
+    output_dir = os.path.join(prefix, "outputs")
+    os.makedirs(output_dir, exist_ok=True)
+    set_seed(config["seed"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[alignment] device={device}")
+
+    image = np.asarray(get_embeddings(prefix), dtype=np.float32)
+    locs = get_locs(prefix, target_shape=image.shape[:2])
+    counts = pd.read_csv(
+            os.path.join(prefix, "cnts.tsv"), sep="\t", index_col=0)
+    gene_names = read_gene_names(os.path.join(prefix, "gene-names.txt"))
+
+    # A1 reason: the expression matrix entering PCA must satisfy the exact
+    # gene-order contract. Validate that no genes are missing/extra, explicitly
+    # align in memory, and then assert the required equality. The source TSV is
+    # not modified.
+    if len(counts.columns) != len(gene_names) or set(counts.columns) != set(gene_names):
+        raise ValueError(
+                "cnts.tsv and gene-names.txt must contain exactly the same "
+                "genes before cross-modal alignment.")
+    counts = counts.loc[:, gene_names]
+    if list(counts.columns) != gene_names:
+        raise RuntimeError(
+                "Failed to satisfy list(cnts.columns) == gene_names before "
+                "cross-modal alignment.")
+    if len(counts) != len(locs):
+        raise ValueError(
+                "Spot count mismatch between cnts.tsv and locs.tsv: "
+                f"{len(counts)} vs {len(locs)}.")
+
+    training_indices, validation_indices = spatial_validation_split(
+            locs, config["validation_fraction"],
+            config["validation_tile_size"], config["seed"])
+    radius = float(read_string(os.path.join(prefix, "radius.txt"))) / 16.0
+    mask = get_disk_mask(radius)
+    image_patches, h_set = build_spot_pixel_neighborhoods(
+            image, locs, mask)
+    morphology_summary = summarize_spot_morphology(image_patches, h_set)
+    counts_array = counts.to_numpy(dtype=np.float32)
+    gene_targets, target_metadata, target_state = prepare_fixed_gene_targets(
+            counts_array, morphology_summary, training_indices,
+            config["hidden_dim"])
+    dataset = MultiModalDataset(gene_targets, image_patches, h_set)
+    generator = torch.Generator().manual_seed(config["seed"])
+    training_loader = DataLoader(
+            Subset(dataset, training_indices.tolist()),
+            batch_size=config["batch_size"], shuffle=True,
+            drop_last=False, generator=generator)
+    validation_loader = DataLoader(
+            Subset(dataset, validation_indices.tolist()),
+            batch_size=config["batch_size"], shuffle=False,
+            drop_last=False)
+
+    model = CrossAlignment(
+            image.shape[-1], config["hidden_dim"], config["num_heads"],
+            config["num_layers"], config["temperature"]).to(device)
+    optimizer = torch.optim.AdamW(
+            model.parameters(), lr=config["lr"],
+            weight_decay=config["weight_decay"])
+
+    history = []
+    best_state = None
+    best_metrics = None
+    best_validation_loss = float("inf")
+    epochs_without_improvement = 0
+    with tqdm(total=config["epochs"] * len(training_loader)) as progress:
+        for epoch in range(config["epochs"]):
+            model.train()
+            total_loss = 0.0
+            for gene_target, image_data, neighbor_data in training_loader:
+                optimizer.zero_grad()
+                loss = model(
+                        gene_target.to(device),
+                        image_data.to(device),
+                        neighbor_data.to(device))
+                loss.backward()
+                optimizer.step()
+                total_loss += float(loss.item())
+                progress.update(1)
+                progress.set_description(
+                        f"Alignment epoch {epoch + 1}/{config['epochs']}")
+                progress.set_postfix(loss=float(loss.item()))
+
+            train_loss = total_loss / max(1, len(training_loader))
+            validation_metrics = evaluate_alignment(
+                    model, validation_loader, device)
+            history.append({
+                "epoch": epoch + 1,
+                "train_loss": train_loss,
+                "validation_loss": validation_metrics["loss"],
+                "validation_objective": validation_metrics["objective"],
+                "validation_cell_consistency": (
+                        validation_metrics["cell_consistency"]),
+                "validation_top1": validation_metrics["top1"],
+                "validation_top5": validation_metrics["top5"],
+                "validation_matched_cosine": validation_metrics["matched_cosine"],
+            })
+            print(
+                    f"[alignment] epoch={epoch + 1} "
+                    f"train_loss={train_loss:.6f} "
+                    f"val_loss={validation_metrics['loss']:.6f} "
+                    f"top1={validation_metrics['top1']:.4f} "
+                    f"top5={validation_metrics['top5']:.4f}")
+
+            # A2 reason: checkpoint selection includes the weak cell-consistency
+            # term because individual embeddings are consumed by dense inference.
+            if validation_metrics["objective"] < best_validation_loss - 1e-4:
+                best_validation_loss = validation_metrics["objective"]
+                best_metrics = validation_metrics
+                best_state = {
+                    name: value.detach().cpu().clone()
+                    for name, value in model.local_transformer.state_dict().items()
+                }
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
+            if epochs_without_improvement >= config["patience"]:
+                print(
+                        f"[alignment] early stop after {epoch + 1} epochs; "
+                        "validation loss did not improve.")
+                break
+
+    if best_state is None:
+        raise RuntimeError("Alignment training did not produce a valid checkpoint.")
+
+    checkpoint_path = os.path.join(output_dir, "crossmodal_alignment.pth")
+    torch.save(best_state, checkpoint_path)
+    target_state_path = os.path.join(
+            output_dir, "crossmodal_target_state.npz")
+    np.savez_compressed(target_state_path, **target_state)
+    history_frame = pd.DataFrame(history)
+    history_frame.to_csv(
+            os.path.join(output_dir, "alignment_history.tsv"),
+            sep="\t", index=False)
+    plt.plot(history_frame["epoch"], history_frame["train_loss"], label="train")
+    plt.plot(
+            history_frame["epoch"], history_frame["validation_loss"],
+            label="validation")
+    plt.xlabel("Epoch")
+    plt.ylabel("Same-spot contrastive loss")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(os.path.join(output_dir, "training_loss_align.png"))
+    plt.close()
+
+    metadata = {
+        "alignment_version": ALIGNMENT_VERSION,
+        "config": config,
+        "n_spots": len(dataset),
+        "n_training_spots": len(training_indices),
+        "n_validation_spots": len(validation_indices),
+        "n_genes": len(gene_names),
+        "gene_order_exact_match_required": True,
+        "gene_names": gene_names,
+        "image_input_dim": int(image.shape[-1]),
+        "spot_mask_cells": int(mask.sum()),
+        "neighbor_offsets": [list(offset) for offset in LOCAL_NEIGHBOR_OFFSETS],
+        "fixed_gene_target": target_metadata,
+        "target_state": target_state_path,
+        "cell_consistency_weight": model.cell_consistency_weight,
+        "best_validation_metrics": best_metrics,
+        "checkpoint": checkpoint_path,
+    }
+    with open(
+            os.path.join(output_dir, "alignment_metadata.json"), "w") as handle:
+        json.dump(metadata, handle, indent=2)
+    print(
+            f"[alignment] saved {checkpoint_path}; "
+            f"best_val_loss={best_metrics['loss']:.6f}; "
+            f"top1={best_metrics['top1']:.4f}; "
+            f"top5={best_metrics['top5']:.4f}")
 
 
 if __name__ == "__main__":
-
-    config = {
-        "gene_input_dim": 1000,
-        "image_input_dim": 579,
-        "hidden_dim": 50,
-        "num_heads": 3,#embed_dim must be divisible by num_heads(3/8)
-        "num_layers": 2,
-        "lr": 1e-5,
-        "batch_size": 1000,
-        "epochs": 100
-    }
-
-    prefix = sys.argv[1]
-    img_data = get_embeddings(prefix)
-    locs = get_locs(prefix, target_shape=img_data.shape[:2])
-    
-    gene_data = pd.read_csv(f'{prefix}cnts.tsv', sep='\t').iloc[:, 1:].to_numpy()#.drop(['spot'], axis=1).to_numpy()#Gene_Block
-    neigh = 4
-
-    factor = 16
-    radius = int(read_string(f'{prefix}radius.txt'))
-    radius = radius / factor
-    
-    dataset = MultiModalDataset(gene_data, img_data, locs, radius, neigh)#gene_data[idx], self.image_data[idx], self.h_set[idx]
-    dataloader = DataLoader(dataset, batch_size=config["batch_size"], shuffle=True)
-    print("alignment data load\n")
-
-    model = cross_alignment(config["gene_input_dim"], config["image_input_dim"],
-                      config["hidden_dim"], config["num_heads"], config["num_layers"])
-    model.to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=config["lr"], weight_decay=1e-5)
-    loss_history = []
-
-    os.makedirs(f'{prefix}outputs', exist_ok=True)
-
-    with tqdm(total=config["epochs"]*len(dataloader)) as pbar:
-        for epoch in range(config["epochs"]):
-            epoch_loss = 0
-            model.train()
-            for gene_data, image_data, h_set in dataloader:
-                optimizer.zero_grad()
-
-                loss = model(gene_data.to(device), image_data.to(device), h_set.to(device))
-                loss.backward()
-                # for name, param in model.named_parameters():
-                #     if param.grad is not None:
-                #         print(f"{name}: {param.grad.norm().item()}")
-                optimizer.step()
-
-                pbar.set_description(f'Epoch [{epoch+1}/{config["epochs"]}]')
-                pbar.set_postfix(loss=loss.item())
-                pbar.update(1)
-
-                if loss.item() < 0.3:
-                    break
-
-                epoch_loss += loss.item()
-
-            avg_loss = epoch_loss / len(dataloader)
-            loss_history.append(avg_loss)
-
-    plt.plot(loss_history)
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.title('Training Loss')
-    plt.savefig(f'{prefix}outputs/training_loss_align.png')
-
-    localt_state_dict = model.local_transformer.state_dict()
-    torch.save(localt_state_dict, f'{prefix}outputs/crossmodal_alignment.pth')
-    print('alignment module training done\n')
-
+    main()

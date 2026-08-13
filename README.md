@@ -1,135 +1,96 @@
-# SRST
+# SpaSuper
 
-## A multimodal and cross-scale deep learning framework for the super-resolution reconstruction of spatial transcriptomics
+SpaSuper reconstructs cell-scale spatial gene expression by combining spot-level
+expression, histology features, ordered local spatial context, and gene-gene
+co-expression information.
 
-## Overview
-<p align="center"> <img src="images/model_pipeline.png" width="90%"> <br> <b>Figure:</b> Overview of the SpaSuper model architecture. </p>
+## Environment
 
-SpaSuper is a multimodal and cross-scale deep learning framework designed for the super-resolution reconstruction of spatial transcriptomics (ST) data. The framework integrates gene expression profiles, histological image features, and spatial information to reconstruct high-resolution spatial gene expression maps from lower-resolution spatial transcriptomics measurements.
+Create the environment and place the two HIPT weights in `checkpoints/`:
 
-The model supports multiple spatial transcriptomics platforms, including Visium, VisiumHD, Xenium, and Spatial Transcriptomics, and provides preprocessing utilities for coordinate alignment and data transformation.
-
-## Installation
-
-We recommend running SpaSuper on a machine equipped with NVIDIA GPUs (e.g., TITAN RTX) with CUDA enabled.
-
-1. Clone the repository
-```
-git clone https://github.com/ByunGuo/SpaSuper
-cd prov-gigapath
-```
-
-2. Create the conda environment
-
-```Shell
+```bash
 conda env create -f environment.yml
-conda activate SpaSuper
+conda activate gigapath
 ```
 
-## Data processing
-Before running the model, the raw spatial transcriptomics data should be preprocessed.
+Required checkpoints:
 
-For high-resolution datasets, the following scripts are provided to generate the required input files.
-### VisiumHD Data
-```Shell
-VisiumHD_process.py
-```
-For VisiumHD, the coordinates are already in pixel space and do not require coordinate transformation.
-Required inputs:
-- VisiumHD spatial transcriptomics data
-
-### Xenium Data
-```Shell
-xenium_process.py
-```
-For Xenium, the coordinates are provided in µm relative to the morphology image. They must be:
-1. Converted from µm to pixel coordinates
-2. Aligned with the histology image
-
-Required inputs:
-- Xenium spatial transcriptomics data
-- Corresponding H&E histology image
-- Image alignment matrix
-
-## Data format
-Below is the expected input data structure. We provide HER2ST-A1 as a demo dataset.
-
-### Required files:
-```
-data_demo/HER2ST-A1/
-├── he-raw.tif             # Raw histology image (TIFF or JPG)
-├── cnts.tsv               # Gene expression count matrix
-├── locs-raw.tsv           # Spot coordinates
-├── pixel-size-raw.txt     # Pixel size in micrometers
-└── radius-raw.txt         # Spot radius in pixels
-```
-### File descriptions
-- he-raw.tif — Raw histology image (TIFF or JPG)
-- cnts.tsv — Gene expression count matrix
-- locs-raw.tsv — Spot spatial coordinates
-- pixel-size-raw.txt — Pixel side length (micrometers)
-    - For Visium data:
-        ```
-        pixel_size_raw ≈ 8000 / 2000 * tissue_hires_scalef
-        ```
-        where ```tissue_hires_scalef``` is stored in ```scalefactors_json.json```.
-    
-    - For full-resolution images: obtain from DPI metadata.
-
-- radius-raw.txt — Spot radius (pixels)
-    - For Visium data:
-        ```
-        spot_radius ≈ spot_diameter_fullres * 0.5 ≈ 55 * 0.5 / pixel_size_raw
-        ```
-    - If unknown, use the utility function in:
-        ```
-        processing_utils/utils.py
-        ```
-
-## Model Checkpoints
-SpaSuper utilizes pretrained ViT-based checkpoints for image feature extraction. The following checkpoints are provided:
-| Checkpoint              | Description                                                                                   | Download / Reference                                    |
-| ----------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| `vit256_small_dino.pth` | Small ViT (256 patch size) pretrained with DINO.  | [HIPT GitHub](https://github.com/mahmoodlab/HIPT/blob/master/HIPT_4K/Checkpoints/vit256_small_dino.pth) |
-| `vit4k_xs_dino.pth`     | Extra-small ViT (4K patch size) pretrained with DINO. | [HIPT GitHub](https://github.com/mahmoodlab/HIPT/blob/master/HIPT_4K/Checkpoints/vit4k_xs_dino.pth) |
-
-
-## Quick Start
-```python
-./run.sh
-```
-Requirements:
-- Python 3.9 or higher
-- GPU acceleration is strongly recommended
-
-## Output and Downstream Analysis
-After reconstruction, the pipeline generates:
-```
-outputs/cnts_super_HIPT/gene.pickle
-outputs/cnts_super_plot/gene.png
-he-rescaled.png
-```
-- This image is spatially aligned with the reconstructed gene expression maps
-- Can be used for visualization of clustering or spatial patterns
-
-Additional downstream analysis utilities are partly provided in:
-```
-processing_utils/utils.py
+```text
+checkpoints/vit256_small_dino.pth
+checkpoints/vit4k_xs_dino.pth
 ```
 
-## Acknowledgements
-The SpaSuper framework uses pretrained hierarchical Vision Transformer (ViT) models. The codebase and model weights build upon:
-- [Vision Transformer](https://arxiv.org/abs/2010.11929)
-- [DINO](https://github.com/facebookresearch/dino)
-- [HIPT](https://github.com/mahmoodlab/HIPT)
+The weights are available from the HIPT project.
 
-We thank the authors for releasing the code and pretrained model weights.
+## Dataset Input
 
-## Contact
-For questions, suggestions, or bug reports, please:
-- Open an issue in this repository
-- Or contact the author via email:
-    ```
-    g1431384383@gmail.com
-    ```
+`run.sh` expects one dataset directory containing:
 
+```text
+he-raw.tif or he-raw.jpg
+cnts.tsv
+locs-raw.tsv
+pixel-size-raw.txt
+radius-raw.txt
+```
+
+`cnts.tsv` contains spots as rows and genes as columns. The first column is the
+spot identifier. `locs-raw.tsv` contains the corresponding spot coordinates.
+
+Raw Xenium and Visium HD data can be converted with
+`data_processing/preprocess_dataset.py`. Run the script with `--help` for the
+platform-specific inputs.
+
+## Complete Pipeline
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash run.sh data_demo/HER2ST_A1/
+```
+
+The command runs the complete reconstruction workflow:
+
+1. Rescale and preprocess the histology image.
+2. Extract HIPT histology features and determine the tissue mask.
+3. Select highly variable genes and rescale spot coordinates.
+4. Construct the gene-gene Pearson correlation matrix.
+5. Train the cell-scale cross-modal alignment module. This stage uses fixed
+   transcriptomic targets, matched-spot contrastive learning, and a weak
+   cell-consistency constraint.
+6. Load and freeze the aligned local spatial encoder, then train the SpaSuper
+   reconstruction model with the expression-informed two-layer PCC-GCN and
+   cell-gene bilinear fusion.
+7. Predict and visualize cell-scale gene expression.
+
+Alignment artifacts are written to:
+
+```text
+outputs/crossmodal_alignment.pth
+outputs/alignment_metadata.json
+outputs/crossmodal_target_state.npz
+outputs/alignment_history.tsv
+```
+
+Reconstructed maps are written to:
+
+```text
+outputs/cnts_super_HIPT/<gene>.pickle
+outputs/cnts_super_plot/<gene>.png
+```
+
+## Evaluation
+
+Evaluation requires a matched high-resolution reference and is therefore kept
+separate from `run.sh`. See the command-line help:
+
+```bash
+python scripts/evaluation.py --help
+```
+
+## Image Feature Checkpoints
+
+SpaSuper uses the pretrained ViT models released with HIPT:
+
+- `vit256_small_dino.pth`
+- `vit4k_xs_dino.pth`
+
+See <https://github.com/mahmoodlab/HIPT> for the original models and license.

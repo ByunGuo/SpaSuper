@@ -14,7 +14,9 @@ from utils import get_embeddings, get_disk_mask, read_string, load_tsv
 
 
 from utils import read_lines, read_string, save_pickle, load_pickle, get_disk_mask
-from train import get_model as train_load_model
+from train import (
+        LOCAL_NEIGHBOR_OFFSETS,
+        get_model as train_load_model)
 from sklearn.neighbors import NearestNeighbors
 
 from utils import (
@@ -84,34 +86,43 @@ def build_knn_set(hp, image_loc, k_neighbors):
     return h_array     
 
 def get_patches_flat(img, locs, mask, k_neighbors):
+    if k_neighbors != len(LOCAL_NEIGHBOR_OFFSETS):
+        raise ValueError(
+                "A1 spot patches require the shared ordered 3x3 "
+                f"neighborhood ({len(LOCAL_NEIGHBOR_OFFSETS)} neighbors).")
     shape = np.array(mask.shape)
     center = shape // 2
     r = np.stack([-center, shape-center], -1)  # offset
-    x_list = []
-    x_neigh_list = []
+    n_cells = int(mask.sum()) if not mask.all() else int(mask.size)
+    x_array = np.empty(
+            (len(locs), n_cells, img.shape[-1]), dtype=img.dtype)
+    x_neigh_array = np.empty(
+            (len(locs), len(LOCAL_NEIGHBOR_OFFSETS), n_cells,
+             img.shape[-1]), dtype=img.dtype)
 
-    model = NearestNeighbors(n_neighbors=k_neighbors)
-    #print("--------------------fit----------------------------\n")
-    model.fit(locs)
-    _, indices = model.kneighbors(locs)
-    for s in locs:
-        patch = img[
-                s[0]+r[0][0]:s[0]+r[0][1],
-                s[1]+r[1][0]:s[1]+r[1][1]]
-        if mask.all():
-            x = patch
-        else:
-            x = patch[mask]
-        x_list.append(x)
-    x_list = np.stack(x_list)
+    # A1 reason: the old h_set contained patches from KNN spots roughly eight
+    # pixels away, while dense inference supplied adjacent pixels. Extract the
+    # same ordered local-pixel neighbors here so pretraining, spot training,
+    # and dense inference share one spatial meaning.
+    padded = np.pad(img, ((1, 1), (1, 1), (0, 0)), mode="edge")
+    for spot_index, s in enumerate(locs):
+        si, sj = int(s[0]) + 1, int(s[1]) + 1
+        patch = padded[
+                si+r[0][0]:si+r[0][1],
+                sj+r[1][0]:sj+r[1][1]]
+        x_array[spot_index] = (
+                patch.reshape(-1, patch.shape[-1])
+                if mask.all() else patch[mask])
 
+        for neighbor_index, (di, dj) in enumerate(LOCAL_NEIGHBOR_OFFSETS):
+            neighbor_patch = padded[
+                    si+r[0][0]+di:si+r[0][1]+di,
+                    sj+r[1][0]+dj:sj+r[1][1]+dj]
+            x_neigh_array[spot_index, neighbor_index] = (
+                    neighbor_patch.reshape(-1, neighbor_patch.shape[-1])
+                    if mask.all() else neighbor_patch[mask])
 
-    for i in range(len(x_list)):
-        idx = indices[i]
-        x_neigh = x_list[idx]
-        x_neigh_list.append(x_neigh)
-    x_neigh_array = np.array(x_neigh_list)
-    return x_list, x_neigh_array
+    return x_array, x_neigh_array
 
 def get_patches_predict(img, locs, mask, name_list, prefix):
     shape = np.array(mask.shape)
@@ -191,7 +202,7 @@ def get_data(prefix):
 
 def get_model_kwargs(kwargs):
     result  = get_model(**kwargs)
-    print(f"[INFO] lr = {kwargs['config']['lr']}, CIGC_ratio = {kwargs['config']['ratio']}, batch_size = {kwargs['config']['batch_size']}")
+    print(f"[INFO] lr = {kwargs['config']['lr']}, batch_size = {kwargs['config']['batch_size']}")
 
     return result
 
@@ -207,8 +218,7 @@ def get_model(
     
     model = train_load_model(
             dataset=dataset, prefix=prefix, pcc_matrix=pcc_matrix,
-            config=config,
-            device=device)#load_saved=load_saved, 
+            config=config, device=device)#load_saved=load_saved,
     model.eval()
     if device == 'cuda':
         torch.cuda.empty_cache()
@@ -234,51 +244,56 @@ def normalize(embs, cnts):
     return embs, cnts, (embs_mean, embs_std), (cnts_min, cnts_max)
 
 
-def predict_single_out(model, img_batch, h_set_batch, idx_grp, name_grp, y_range, pcc_mat, ratio):
-    img_batch = torch.tensor(img_batch, device='cuda')
-    h_set_batch = torch.tensor(h_set_batch, device='cuda')
-
+def predict_single_out(
+        model, img_batch, h_set_batch, y_range, pcc_mat, device):
+    img_batch = torch.as_tensor(img_batch, device=device, dtype=torch.float32)
+    h_set_batch = torch.as_tensor(h_set_batch, device=device, dtype=torch.float32)
 
     img_batch = img_batch.permute(1, 0, 2)
     h_set_batch = h_set_batch.permute(1, 0, 2, 3)
 
     hcp_set = []
-    pcc_embs = model.cigc(pcc_mat)
     for i in range(img_batch.shape[0]):
         hp_cell = img_batch[i]
         h_k_cell = h_set_batch[i]
-    
+
         hcp_set_cell = model.local_transformer(hp_cell, h_k_cell)
         hcp_cat = torch.cat([hcp_set_cell, hp_cell], dim=1)
-
-        y = model.mlp(hcp_cat, indices=None)
-
-        
-        pred = torch.einsum("cd,gd->cg", y, pcc_embs)
-        hcp_set.append(pred)
+        hcp_set.append(hcp_cat)
 
     hcp_set_cat = torch.stack(hcp_set)
-    
-    y_pred = hcp_set_cat.permute(1, 0, 2)
-    del img_batch, h_set_batch  
-    torch.cuda.empty_cache()
+    latent = hcp_set_cat.permute(1, 0, 2)
 
+    if hasattr(model, "predict_from_latent"):
+        outputs = model.predict_from_latent(latent, pcc_mat)
+        y_pred = outputs.get("pred_cell")
+        if y_pred is None:
+            raise KeyError("model.predict_from_latent() must return 'pred_cell'.")
+    else:
+        y = model.mlp(latent, indices=None)
+        pcc_embs = model.cigc(pcc_mat)
+        if hasattr(model, "selected_fusion_cell"):
+            y_pred = model.selected_fusion_cell(y, pcc_embs)
+        else:
+            y_pred = torch.einsum("bcd,gd->bcg", y, pcc_embs)
+
+    if y_pred.shape[-1] != y_range.shape[0]:
+        raise ValueError(
+            "Prediction gene dimension does not match y_range: "
+            f"pred_cell has {y_pred.shape[-1]} outputs, "
+            f"but y_range has {y_range.shape[0]} genes."
+        )
+
+    del img_batch, h_set_batch
+    if device == 'cuda':
+        torch.cuda.empty_cache()
+
+    scale = y_range[:, 1] - y_range[:, 0]
+    offset = y_range[:, 0]
     y = y_pred.cpu().detach().numpy()
-    y *= y_range[:, 1] - y_range[:, 0]
-    y += y_range[:, 0]
-    return y#(num_group,cols,gene_nums)
+    y = y * scale + offset
+    return y
 
-
-def predict_single_lat(model, x, neigh):
-    x = torch.tensor(x, device='cuda')
-    neigh = torch.tensor(neigh, device='cuda')
-    neigh = neigh.permute(0, 2, 1, 3)
-
-    z = model.inp_to_lat(x, neigh)
-    z = z.permute(1, 0, 2)
-
-    z = z.cpu().detach().numpy()
-    return z
 
 def list_shape(lst):
     if isinstance(lst, list):
@@ -286,24 +301,46 @@ def list_shape(lst):
     else:
         return []
     
-def neigh_for_cell(embs, n_neighbors):#embs, cnts, locs
-    rows, cols = np.indices(embs.shape[:2])
-    position_matrix = np.column_stack((rows.ravel(), cols.ravel()))
-    embs_re = embs.reshape(-1, embs.shape[-1])
-    model = NearestNeighbors(
-            n_neighbors=n_neighbors)
-    model.fit(position_matrix)
-    _, ind = model.kneighbors(position_matrix)
+class LocalNeighborBatchSequence:
+    """Lazily materialize one ordered 3x3-neighbor row batch at a time."""
 
-    emb_neigh_list = []
-    for i in range(len(embs_re)):
-        emb_neigh = embs_re[ind[i]]
-        emb_neigh_list.append(emb_neigh)
-    embs_neigh_array = np.array(emb_neigh_list)
+    def __init__(self, embs, batch_size_row):
+        self.n_rows, self.n_cols, self.n_features = embs.shape
+        self.batch_size_row = int(batch_size_row)
+        self.padded = np.pad(
+                embs, ((1, 1), (1, 1), (0, 0)), mode="edge")
 
-    embs_neigh_reshaped = embs_neigh_array.reshape(embs.shape[0], embs.shape[1], n_neighbors, embs_neigh_array.shape[-1])
+    def __len__(self):
+        return int(np.ceil(self.n_rows / self.batch_size_row))
 
-    return embs_neigh_reshaped
+    def __getitem__(self, batch_index):
+        if batch_index < 0:
+            batch_index += len(self)
+        if batch_index < 0 or batch_index >= len(self):
+            raise IndexError(batch_index)
+        start = batch_index * self.batch_size_row
+        stop = min(start + self.batch_size_row, self.n_rows)
+        neighbors = []
+        for di, dj in LOCAL_NEIGHBOR_OFFSETS:
+            neighbors.append(self.padded[
+                    start+1+di:stop+1+di,
+                    1+dj:1+dj+self.n_cols])
+        batch = np.stack(neighbors, axis=2)
+        if stop - start < self.batch_size_row:
+            padding = np.zeros(
+                    (self.batch_size_row - (stop - start), self.n_cols,
+                     len(LOCAL_NEIGHBOR_OFFSETS), self.n_features),
+                    dtype=batch.dtype)
+            batch = np.concatenate([batch, padding], axis=0)
+        return batch
+
+
+def local_neighbor_batches(embs, batch_size_row):
+    """Return a lazy sequence of ordered 3x3 neighbor tensors."""
+    # A1 reason: constructing all eight dense neighbors at once would allocate
+    # roughly 18 GB for HBCHD. Lazy materialization preserves the exact A1
+    # neighborhood while retaining only the current row batch.
+    return LocalNeighborBatchSequence(embs, batch_size_row)
  
 def pad_and_batch(data, batch_size_row):
     """
@@ -342,7 +379,7 @@ def pad_and_batch(data, batch_size_row):
     return data_batches, padding_rows
 
 def predict(
-        model_states, x_batches, neigh_batches, name_list, y_range, prefix, pcc_matrix, ratio, target_shape, locs_ori, radius,
+        model_states, x_batches, neigh_batches, name_list, y_range, prefix, pcc_matrix, target_shape, locs_ori, radius,
         device='cuda'):
 
     # states: different initial values for training
@@ -361,13 +398,17 @@ def predict(
         name_grp = name_list[idx_grp]
         
         y_ran = y_range[idx_grp]
-        y_grp = np.concatenate([
-            np.median([
-                predict_single_out(mod, x_bat, neigh_bat, idx_grp, name_grp, y_ran, pcc_matrix, ratio)
+        final_batches = []
+        for x_bat, neigh_bat in zip(x_batches, neigh_batches):
+            state_predictions = [
+                predict_single_out(
+                    mod, x_bat, neigh_bat, y_ran, pcc_matrix, device)
                 for mod in model_states
-            ], axis=0)
-            for x_bat, neigh_bat in zip(x_batches, neigh_batches)
-            ])
+            ]
+            final_batches.append(
+                    np.median(state_predictions, axis=0)[
+                        ..., idx_grp])
+        y_grp = np.concatenate(final_batches)
         y_grp = y_grp[:num_rows, ...]
         print(f'y_grp shape:{y_grp.shape}')
 
@@ -378,11 +419,11 @@ def predict(
         #cell prediction
         for i, name in enumerate(name_grp):
             y_single = y_grp[..., i]
-            #y_single = y_single[:num_rows, :]
             save_pickle(y_single, f'{prefix}cnts_super_HIPT/{name}.pickle')
 
+
 def impute(
-        embs, cnts, locs, locs_ori, radius, config, k_neigh, prefix, pcc_matrix, ratio,
+        embs, cnts, locs, locs_ori, radius, config, k_neigh, prefix, pcc_matrix,
         n_states=1, load_saved=False, device='cuda', n_jobs=1):
 
     names = cnts.columns
@@ -392,11 +433,9 @@ def impute(
     target_shape = embs.shape[:2]
     
     __, cnts, __, (cnts_min, cnts_max) = normalize(embs, cnts)
-    ratios_list = [0.9, 0.1, 1, 0.3, 0.5]
     kwargs_list = []
-    for i, ratio in zip(range(n_states), ratios_list):
+    for _ in range(n_states):
         cfg = copy.deepcopy(config)
-        cfg.update({'ratio': ratio})
         kwargs =dict(
                     x=embs, y=cnts, locs=locs, radius=radius,
                     config=cfg, k_neigh=k_neigh, pcc_matrix=pcc_matrix,
@@ -414,7 +453,7 @@ def impute(
             out_list = pool.map(get_model_kwargs, kwargs_list)
 
     model_list = [out[0] for out in out_list]
-    
+
     dataset_list = [out[1] for out in out_list]
     mask_size = dataset_list[0].mask.sum()
     print(f"mask{dataset_list[0].mask},{dataset_list[0].mask.shape} mask size{mask_size.shape}")#(11,11)
@@ -423,23 +462,20 @@ def impute(
     cnts_range /= mask_size
 
     batch_size_row = config["batch_size"]
-    neigh_cell = 5
-    h_set = neigh_for_cell(embs, neigh_cell)
-
     img_batches, padding_row = pad_and_batch(embs, batch_size_row)
-    h_set_batches, _ = pad_and_batch(h_set, batch_size_row)
+    h_set_batches = local_neighbor_batches(embs, batch_size_row)
 
     print(f"img batches: {len(img_batches)}, {img_batches[0].shape}")
     print(f"h_set batches: {len(h_set_batches)}, {h_set_batches[0].shape}")
-    print(cnts.shape, embs.shape, h_set.shape)
+    print(cnts.shape, embs.shape)
 
     del embs
-    prefix_out = prefix + 'outputs/'
+    prefix_out = os.path.join(prefix, 'outputs') + os.sep
     os.makedirs(f'{prefix_out}cnts_super_HIPT', exist_ok=True)#save pickle
     os.makedirs(f'{prefix_out}cnts_super_plot', exist_ok=True)#save plot
     with torch.no_grad():
         predict(
-                model_states=model_list, x_batches=img_batches, neigh_batches=h_set_batches, pcc_matrix=pcc_matrix, ratio=ratio,
+                model_states=model_list, x_batches=img_batches, neigh_batches=h_set_batches, pcc_matrix=pcc_matrix,
                 name_list=names, y_range=cnts_range,target_shape=target_shape, locs_ori=locs_ori, radius=radius,
                 prefix=prefix_out, device=device)
     # show_results(cnts_pred, names, prefix)
@@ -458,20 +494,25 @@ def get_args():
 
 def main():
     config = {
-        "gene_numbers": 1000,
+        "gene_numbers": None,
         "image_input_dim": 579,
+        # Shared-target experiment returns to A4's 50-dimensional bottleneck;
+        # only the fixed cross-modal target construction changes.
         "hidden_dim": 50,
-        "num_heads": 3,
+        # The compact 128-dimensional Transformer context uses four attention
+        # heads; the 50-dimensional output is projected only after attention.
+        "num_heads": 4,
         "num_layers": 2,
         "lr": 1e-4,
         "batch_size": 256,
-        "ratio": 1,
-        "epochs": 400
+        "epochs": 400,
     }
     args = get_args()
+    args.prefix = args.prefix.rstrip(os.sep) + os.sep
+    if args.epochs is not None:
+        config["epochs"] = args.epochs
     
     embs, cnts, locs, locs_ori = get_data(args.prefix)
-    args = get_args()
 
     n_samples = cnts.shape[0]
     if n_samples < 1000:
@@ -481,15 +522,30 @@ def main():
     radius = int(read_string(f'{args.prefix}radius.txt'))
     radius = radius / factor
     
-    pcc_matrix = pd.read_csv(f'{args.prefix}pcc_ori_reorder.tsv', sep='\t').drop(['Unnamed: 0'], axis=1).to_numpy()
-    CIGC_ratio = config["ratio"]
+    gene_names = list(cnts.columns)
+    config["gene_numbers"] = len(gene_names)
+    config["gene_names"] = gene_names
+    config["alignment_dir"] = os.path.join(args.prefix, "outputs")
+    print(f"[INFO] genes loaded: {config['gene_numbers']}")
 
-    k_neigh = 4
+    pcc_path = os.path.join(args.prefix, "pcc_ori_reorder.tsv")
+    pcc_frame = pd.read_csv(pcc_path, sep='\t', index_col=0)
+    pcc_frame = pcc_frame.loc[gene_names, gene_names]
+    pcc_matrix = pcc_frame.to_numpy(dtype=np.float32)
+    if pcc_matrix.shape != (config["gene_numbers"], config["gene_numbers"]):
+        raise ValueError(
+                "PCC matrix shape does not match loaded genes: "
+                f"{pcc_matrix.shape} vs "
+                f"({config['gene_numbers']}, {config['gene_numbers']}).")
+    print(f"[INFO] using gene-graph matrix: {pcc_path}")
+    # A1 reason: spot training now uses the same ordered 3x3 neighborhood as
+    # dense inference instead of KNN neighborhoods of other spots.
+    k_neigh = len(LOCAL_NEIGHBOR_OFFSETS)
 
 
     impute(
             embs=embs, cnts=cnts, locs=locs, locs_ori=locs_ori, radius=radius,
-            config=config, k_neigh=k_neigh,pcc_matrix=pcc_matrix, ratio=CIGC_ratio,
+            config=config, k_neigh=k_neigh,pcc_matrix=pcc_matrix,
             n_states=args.n_states, prefix=args.prefix,
             load_saved=args.load_saved,
             device=args.device, n_jobs=args.n_jobs)
